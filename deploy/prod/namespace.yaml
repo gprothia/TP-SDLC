@@ -43,3 +43,11 @@ spec:
   ingress:
     - from:
         - podSelector: {}
+---
+# The API's identity. With Cloud SQL connected, it is the identity the Cloud SQL Auth Proxy
+# signs in with (Workload Identity; scripts/cloudsql-setup.sh grants roles/cloudsql.client).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  namespace: ${NS}
