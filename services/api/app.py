@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import hashlib
 import hmac
@@ -34,11 +35,13 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 import driver_directory
+import storage
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from storage import DRIVERS, REQUESTS
 
 # --------------------------------------------------------------------------- config
 
@@ -54,7 +57,18 @@ TOKEN_TTL_S = 8 * 3600
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 APP_TRACK = os.environ.get("APP_TRACK", "")
 
-app = FastAPI(title="Roadside Assistance API", version="1.0.0")
+
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Bring the database schema up to date, then load demo data that isn't there yet."""
+    applied = await storage.migrate()
+    emit("startup", storage="postgres" if storage.DATABASE_URL else "memory", migrations=applied)
+    if SEED:
+        await seed()
+    yield
+
+
+app = FastAPI(title="Roadside Assistance API", version="1.0.0", lifespan=lifespan)
 
 # --------------------------------------------------------------------------- logging
 
@@ -286,8 +300,6 @@ class HelpType(StrEnum):
 
 
 STATUSES = ["received", "assigned", "en_route", "arrived", "completed"]
-REQUESTS: dict[str, dict] = {}
-DRIVERS: dict[str, dict] = {}
 ALLOWED_RATING_TAGS = ("On time", "Friendly driver", "Explained the fix")
 
 
@@ -295,8 +307,7 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _seed_drivers() -> None:
-    DRIVERS.clear()
+async def _seed_drivers() -> None:
     for d in (
         {
             "driver_name": "Sam Rivera",
@@ -339,13 +350,12 @@ def _seed_drivers() -> None:
             "total_stars": 15,
         },
     ):
-        DRIVERS[d["driver_name"]] = d
+        await DRIVERS.put(d, only_if_new=True)
 
 
-def seed() -> None:
-    REQUESTS.clear()
-    AUDIT.clear()
-    _seed_drivers()
+async def seed() -> None:
+    """Demo data. Only adds what is missing, so restarting a copy never wipes real data."""
+    await _seed_drivers()
     r = {
         "id": "RSA-1001",
         "member": "bob",
@@ -362,11 +372,7 @@ def seed() -> None:
         "history": [{"status": "received", "at": now()}, {"status": "assigned", "at": now()}],
         "created_at": now(),
     }
-    REQUESTS[r["id"]] = r
-
-
-if SEED:
-    seed()
+    await REQUESTS.put(r, only_if_new=True)
 
 
 def new_id() -> str:
@@ -416,7 +422,7 @@ async def create_request(body: HelpRequestIn, user: dict = Depends(require("memb
         "history": [{"status": "received", "at": now()}],
         "created_at": now(),
     }
-    REQUESTS[r["id"]] = r
+    await REQUESTS.put(r)
     audit("request.created", actor=user["sub"], target=r["id"], type=r["type"])
     return r
 
@@ -426,8 +432,7 @@ async def create_request(body: HelpRequestIn, user: dict = Depends(require("memb
 
 @app.get("/v1/requests")
 async def list_requests(user: dict = Depends(require("member", "dispatcher"))):
-    rows = [r for r in REQUESTS.values() if visible(r, user)]
-    return sorted(rows, key=lambda r: r["created_at"], reverse=True)
+    return await REQUESTS.list(member=None if user["role"] == "dispatcher" else user["sub"])
 
 
 # RSA-005: cache partner lookups (5 min TTL) so request details stays within SLO budget (≤ 300 ms).
@@ -448,7 +453,7 @@ async def _is_driver_verified(driver_name: str) -> bool:
 
 @app.get("/v1/requests/{request_id}")
 async def get_request(request_id: str, user: dict = Depends(require("member", "dispatcher"))):
-    r = REQUESTS.get(request_id)
+    r = await REQUESTS.get(request_id)
     if not r or not visible(r, user):  # never reveal that someone else's request exists
         raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
     # RSA-005: is the assigned driver verified by the partner Driver Directory?
@@ -472,7 +477,7 @@ class UpdateIn(BaseModel):
 
 @app.patch("/v1/requests/{request_id}")
 async def update_request(request_id: str, body: UpdateIn, user: dict = Depends(require("dispatcher"))):
-    r = REQUESTS.get(request_id)
+    r = await REQUESTS.get(request_id)
     if not r:
         raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
     changes = body.model_dump(exclude_none=True)
@@ -482,6 +487,7 @@ async def update_request(request_id: str, body: UpdateIn, user: dict = Depends(r
             raise ApiError(409, "INVALID_TRANSITION", f"Cannot move from {cur} to {new}")
         r["history"].append({"status": new, "at": now()})
     r.update(changes)
+    await REQUESTS.put(r)
     audit("request.updated", actor=user["sub"], target=request_id, changes=changes)
     return r
 
@@ -494,7 +500,7 @@ CANCELLABLE_STATUSES = {"received", "assigned", "en_route"}
 
 @app.post("/v1/requests/{request_id}/cancel")
 async def cancel_request(request_id: str, user: dict = Depends(require("member"))):
-    r = REQUESTS.get(request_id)
+    r = await REQUESTS.get(request_id)
     if not r or r["member"] != user["sub"]:
         raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
     if r["status"] not in CANCELLABLE_STATUSES:
@@ -502,6 +508,7 @@ async def cancel_request(request_id: str, user: dict = Depends(require("member")
     prev = r["status"]
     r["status"] = "cancelled"
     r["history"].append({"status": "cancelled", "at": now()})
+    await REQUESTS.put(r)
     audit("request.cancelled", actor=user["sub"], target=request_id, previous_status=prev)
     return r
 
@@ -535,14 +542,15 @@ class RatingIn(BaseModel):
         return trimmed
 
 
-def _find_or_create_driver(driver_name: str, truck_unit: str | None) -> dict:
-    if driver_name in DRIVERS:
-        return DRIVERS[driver_name]
-    for name, entry in DRIVERS.items():
-        if name.split(" ")[0].lower() == driver_name.lower():
+async def _find_or_create_driver(driver_name: str, truck_unit: str | None) -> dict:
+    found = await DRIVERS.get(driver_name)
+    if found:
+        return found
+    for entry in await DRIVERS.all():
+        if entry["driver_name"].split(" ")[0].lower() == driver_name.lower():
             return entry
     slug = re.sub(r"[^a-z0-9]+", "-", driver_name.lower()).strip("-") or "driver"
-    DRIVERS[driver_name] = {
+    entry = {
         "driver_name": driver_name,
         "photo_url": f"/avatars/{slug}.svg",
         "truck_unit": truck_unit or "Truck #T-100",
@@ -550,12 +558,13 @@ def _find_or_create_driver(driver_name: str, truck_unit: str | None) -> dict:
         "rating_count": 0,
         "total_stars": 0,
     }
-    return DRIVERS[driver_name]
+    await DRIVERS.put(entry)
+    return entry
 
 
 @app.post("/v1/requests/{request_id}/rating", status_code=201)
 async def rate_request(request_id: str, body: RatingIn, user: dict = Depends(require("member"))):
-    r = REQUESTS.get(request_id)
+    r = await REQUESTS.get(request_id)
     if not r or r["member"] != user["sub"]:
         raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
     if r["status"] != "completed" or not r.get("driver_name"):
@@ -563,9 +572,8 @@ async def rate_request(request_id: str, body: RatingIn, user: dict = Depends(req
     if r.get("rating") is not None:
         raise ApiError(409, "ALREADY_RATED", "This rescue has already been rated")
 
-    driver = _find_or_create_driver(r["driver_name"], r.get("driver_truck"))
-    driver["total_stars"] += body.stars
-    driver["rating_count"] += 1
+    driver = await _find_or_create_driver(r["driver_name"], r.get("driver_truck"))
+    await DRIVERS.add_rating(driver["driver_name"], body.stars)
 
     rating = {
         "request_id": request_id,
@@ -576,6 +584,7 @@ async def rate_request(request_id: str, body: RatingIn, user: dict = Depends(req
         "created_at": now(),
     }
     r["rating"] = rating
+    await REQUESTS.put(r)
     audit("rating.created", actor=user["sub"], target=request_id, stars=body.stars, tags=body.tags)
     return rating
 
@@ -583,7 +592,7 @@ async def rate_request(request_id: str, body: RatingIn, user: dict = Depends(req
 @app.get("/v1/drivers/leaderboard")
 async def driver_leaderboard(user: dict = Depends(require("member", "dispatcher"))):
     qualified = []
-    for d in DRIVERS.values():
+    for d in await DRIVERS.all():
         if d["rating_count"] < 5:
             continue
         avg = round(d["total_stars"] / d["rating_count"], 2)

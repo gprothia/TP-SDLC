@@ -65,10 +65,18 @@ jobs:
 
       - name: Deploy API (private; seeded demo data; test hooks OFF)
         run: |
-          # In-memory storage: keep a single instance so every request sees the same data.
+          # Storage (CODE-10..12): Cloud SQL once vars.UAT_CLOUDSQL_INSTANCE is set (see
+          # docs/cloud-sql.md); the connection string comes from Secret Manager, never from here.
+          # Until then, in-memory storage on a single instance, so every request sees the same data.
+          if [ -n "${{ vars.UAT_CLOUDSQL_INSTANCE }}" ]; then
+            db=(--add-cloudsql-instances "${{ vars.UAT_CLOUDSQL_INSTANCE }}"
+                --set-secrets "DATABASE_URL=tp-sdlc-uat-database-url:latest" --max-instances 3)
+          else
+            db=(--max-instances 1)
+          fi
           gcloud run deploy "$API_SERVICE" --image "$AR/api:$SHA" --region "$REGION" \
             --service-account "$API_SA" --no-allow-unauthenticated --port 8080 \
-            --min-instances 0 --max-instances 1 \
+            --min-instances 0 "${db[@]}" \
             --set-env-vars "SEED_TEST_DATA=true,ENABLE_TEST_HOOKS=false" \
             --labels "env=uat,app=tp-sdlc,commit=${SHA:0:7}" --quiet
           api_url=$(gcloud run services describe "$API_SERVICE" --region "$REGION" --format='value(status.url)')

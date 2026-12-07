@@ -95,6 +95,79 @@ jobs:
           exit-code: "1"
           skip-dirs: standards,prototypes
 
+  # 1d) CodeMender (standards/security.md SEC-13): Google's AI code-security agent reviews the
+  # code this PR changes and the files that depend on it. It validates what it finds, so a
+  # finding is a real, exploitable flaw. Blocks the merge on a CRITICAL or HIGH finding in
+  # changed code; findings in untouched code are reported only. Findings appear in the PR's
+  # Files tab and under Security -> Code scanning (SARIF).
+  # Off until the repository variable CODEMENDER_ENABLED is "true": it needs CodeMender preview
+  # access on the project and roles/aiplatform.user for the CI service account. Until then the
+  # check is skipped, which GitHub counts as passed.
+  codemender:
+    if: vars.CODEMENDER_ENABLED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      security-events: write   # upload findings to code scanning
+      actions: read
+    env:
+      CM_DOWNLOAD_URL: https://artifactregistry.googleapis.com/download/v1/projects/cmoc-prod/locations/us/repositories/codemender-cli-production/files/cm%3Astable%3Acm-linux-amd64.zip:download?alt=media
+      FAIL_ON: CRITICAL,HIGH
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0, persist-credentials: false }   # the base branch, for the diff
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Install the CodeMender CLI
+        run: |
+          curl -fsSL -H "Authorization: Bearer $(gcloud auth print-access-token)" -o "$RUNNER_TEMP/cm.zip" "$CM_DOWNLOAD_URL"
+          unzip -q "$RUNNER_TEMP/cm.zip" -d "$RUNNER_TEMP/cm" && chmod +x "$RUNNER_TEMP/cm/cm"
+          echo "$RUNNER_TEMP/cm" >> "$GITHUB_PATH"
+      - name: Scan the code this PR changes (SEC-13)
+        id: scan
+        run: |
+          cm init
+          set +e
+          cm find . --diff="origin/$BASE_REF" --diff-workers=16 --fail-on="$FAIL_ON" \
+            --format=sarif --output=codemender.sarif --sandbox=false --yes --bypass-warning
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # A short table on the run page: findings by severity.
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, pathlib
+          p = pathlib.Path("codemender.sarif")
+          results = json.loads(p.read_text())["runs"][0].get("results", []) if p.exists() else []
+          sev = collections.Counter(
+              (r.get("properties", {}).get("severity") or r.get("level", "note")).upper() for r in results
+          )
+          print("### CodeMender (SEC-13)\n")
+          print("| Severity | Findings |\n|---|---|")
+          for s, n in sorted(sev.items()):
+              print(f"| {s} | {n} |")
+          if not results:
+              print("| none | 0 |")
+          print("\nFix a finding from Antigravity: *Have CodeMender fix <finding ID> and validate the fix.*")
+          PY
+      - name: Show findings in the PR (code scanning)
+        if: always() && hashFiles('codemender.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5 (SEC-11)
+        with:
+          sarif_file: codemender.sarif
+          category: codemender
+      - name: Fail on CRITICAL or HIGH findings in changed code
+        run: |
+          case "${{ steps.scan.outputs.status }}" in
+            0) echo "No blocking findings." ;;
+            1) echo "::error::CodeMender found CRITICAL or HIGH issues in code this PR changes (SEC-13)."; exit 1 ;;
+            *) echo "::error::The CodeMender scan itself failed (exit ${{ steps.scan.outputs.status }})."; exit 1 ;;
+          esac
+
   # 2) Advisory: Gemini compares changed specs with changed tests and comments on the PR.
   gemini-spec-review:
     # Skip on fork PRs (no OIDC) and until Google Cloud is connected (repo variables set).
