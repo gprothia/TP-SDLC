@@ -13,8 +13,10 @@ spec:
           image: api
           ports: [{ containerPort: 8080 }]
           env:
-            - { name: SEED_TEST_DATA, value: "true" }      # loads TEST-SKU-1 etc.
+            - { name: SEED_TEST_DATA, value: "true" }      # demo users' requests and drivers
             - { name: ENABLE_TEST_HOOKS, value: "true" }   # sandbox only: test-only endpoints
+            # The sandbox's own PostgreSQL (postgres.yaml); the API applies its migrations at start.
+            - { name: DATABASE_URL, value: "postgresql://roadside@postgres:5432/roadside" }
           readinessProbe:
             httpGet: { path: /healthz, port: 8080 }
             periodSeconds: 5

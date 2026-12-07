@@ -9,6 +9,7 @@
 
 ## Standards (DEL-3)
 - [ ] `standards/checks/all.sh` passes
+- [ ] CodeMender: no CRITICAL or HIGH finding in changed code (SEC-13); fixes kept: <!-- IDs, or none -->
 - [ ] No new library outside the approved list (CODE-2)
 - Rules that decided something in this change: <!-- e.g. AAA-7, SEC-9 -->
 

@@ -32,6 +32,7 @@ git clone --recurse-submodules https://github.com/gprothia/TP-SDLC.git
 | `standards/checks/all.sh` | Every standards check in one command: spec format, traceability, approved libraries, Dockerfiles, style, code security |
 | `specs/` | What the app must do, written from `standards/templates/spec.md` |
 | `services/api`, `services/web` | The API (FastAPI, `/v1`) and the website (sign-in, requests, dispatcher updates) |
+| `services/api/storage.py`, `migrations/` | Data: PostgreSQL when `DATABASE_URL` is set (every GKE sandbox has its own), in memory otherwise; `docs/cloud-sql.md` connects UAT |
 | `tests/api`, `tests/ui` | pytest and Playwright suites; every test tagged with its spec rule |
 | `scripts/sandbox.sh` | Pre-PR GKE run: build, stage as pods, run all tests, publish evidence |
 | `ruff.toml` | One line: use the standards' Python rules |

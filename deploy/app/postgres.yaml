@@ -1,0 +1,41 @@
+# A throwaway PostgreSQL for each sandbox (standards/coding.md CODE-10..12). Its data lives
+# only as long as the sandbox. UAT and production use Cloud SQL instead.
+# No password: only pods in this sandbox's namespace can reach it (the namespace's
+# NetworkPolicy), so trust sign-in keeps every secret out of the repository (SEC-1).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{ containerPort: 5432 }]
+          env:
+            - { name: POSTGRES_USER, value: roadside }
+            - { name: POSTGRES_DB, value: roadside }
+            - { name: POSTGRES_HOST_AUTH_METHOD, value: trust }   # sandbox only, see above
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "roadside", "-d", "roadside"] }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432, targetPort: 5432 }]

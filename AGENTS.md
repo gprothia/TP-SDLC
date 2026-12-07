@@ -52,7 +52,7 @@ These are facts about this repository, not rules.
 
 - **Spec IDs:** `RSA-` for features, `STD-` for the shared baseline (`specs/STD-001`, which
   tests the standards on every run).
-- **API** (`services/api`): FastAPI, in-memory storage seeded at start (`SEED_TEST_DATA=true`):
+- **API** (`services/api`): FastAPI, demo data added at start if missing (`SEED_TEST_DATA=true`):
   users `alice`, `bob` (members), `dana` (dispatcher); request `RSA-1001` (Bob's). Use
   `require("member", ...)` for roles, `audit(...)` for every change, `ApiError(status, code,
   message)` for errors. Logging and request IDs are automatic. Test-only endpoints are
@@ -60,6 +60,12 @@ These are facts about this repository, not rules.
 - **Partner system:** the Driver Directory, through `services/api/driver_directory.py`
   (`lookup(driver_name)`). Each call is a round trip to the partner; test environments use an
   instant stub.
+- **Data** (`services/api/storage.py`): PostgreSQL when `DATABASE_URL` is set, otherwise in
+  memory. Use `REQUESTS` / `DRIVERS` (`get`, `list`/`all`, `put`); they hand out copies, so
+  always `put()` a changed record. Schema changes are a new file in
+  `services/api/migrations/` (CODE-11), applied at start-up. Each GKE sandbox has its own
+  PostgreSQL (`deploy/app/postgres.yaml`); UAT uses Cloud SQL once `docs/cloud-sql.md` is done;
+  production still uses memory.
 - **Website** (`services/web`): FastAPI-rendered pages. The browser only talks to the website,
   which calls the API server-side with the signed-in user's token (cookie `session`).
 - **API test fixtures** (`tests/api/conftest.py`): `api` (signed out), `as_user("alice")`,
@@ -74,6 +80,7 @@ These are facts about this repository, not rules.
 | Command | What it does |
 |---|---|
 | `standards/checks/all.sh` | Every standards check that runs without the cloud |
+| "Is this safe to commit? Check my changes with CodeMender." | CodeMender diff scan (SEC-13), with the `codemender-security` plugin |
 | `gh issue create --title "[Request] …" --label request --body-file .tmp/feature-request.md` | Post a feature request (SPEC-1), after showing it |
 | `cd services/api && ENABLE_TEST_HOOKS=true uvicorn app:app --port 8080` | Run the API locally |
 | `cd services/web && API_URL=http://localhost:8080 uvicorn app:app --port 3000` | Run the website locally |
