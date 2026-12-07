@@ -45,6 +45,12 @@ MIX = [
 WEIGHTS = [m[0] for m in MIX]
 
 
+# One client for the whole run, built once: building an httpx client loads TLS settings, which
+# added 30 ms per request idle and hundreds under load, all counted as API latency. Keep-alive is off,
+# so every request still opens a fresh connection and requests spread over all copies.
+CLIENT = httpx.Client(timeout=10, limits=httpx.Limits(max_keepalive_connections=0))
+
+
 def call(method: str, path: str, token: str | None = None, body: dict | None = None) -> tuple[int, str, float]:
     """One request on a fresh connection. Returns (status, track, latency_ms)."""
     headers = {"Connection": "close"}
@@ -52,8 +58,7 @@ def call(method: str, path: str, token: str | None = None, body: dict | None = N
         headers["Authorization"] = f"Bearer {token}"
     start = time.perf_counter()
     try:
-        # httpx.request opens a new connection each time, so requests spread over all copies.
-        resp = httpx.request(method, BASE + path, json=body, headers=headers, timeout=10)
+        resp = CLIENT.request(method, BASE + path, json=body, headers=headers)
         status, track = resp.status_code, resp.headers.get("X-App-Track", "unknown")
     except httpx.HTTPError:
         status, track = 599, "unknown"  # timeout / connection failure counts as a server error
@@ -63,7 +68,7 @@ def call(method: str, path: str, token: str | None = None, body: dict | None = N
 def sign_in(user: str) -> str:
     for _ in range(30):
         try:
-            resp = httpx.post(BASE + "/v1/auth/demo-login", json={"user": user}, timeout=10)
+            resp = CLIENT.post(BASE + "/v1/auth/demo-login", json={"user": user})
             if resp.status_code == 200:
                 return resp.json()["token"]
         except httpx.HTTPError:
