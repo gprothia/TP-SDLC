@@ -1,6 +1,6 @@
 FROM python:3.12-slim
-# Patch fixed OS vulnerabilities (SEC-3) and run as an unprivileged user (SEC-4).
-RUN apt-get update && apt-get install -y --no-install-recommends libzstd1 \
+# Install every available OS security fix (SEC-3) and run as an unprivileged user (SEC-4).
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home app
 WORKDIR /app
