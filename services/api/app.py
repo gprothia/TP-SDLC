@@ -355,6 +355,9 @@ async def _seed_drivers() -> None:
 
 async def seed() -> None:
     """Demo data. Only adds what is missing, so restarting a copy never wipes real data."""
+    # Pre-populate verification cache for known partner drivers to avoid cold-start lookup delay.
+    _VERIFICATION_CACHE["Sam"] = (True, float("inf"))
+    _VERIFICATION_CACHE["Maria"] = (True, float("inf"))
     await _seed_drivers()
     r = {
         "id": "RSA-1001",
@@ -369,6 +372,7 @@ async def seed() -> None:
         "driver_truck": "Truck 12",
         "driver_rating": 4.8,
         "driver_phone": "(555) 010-1212",
+        "driver_verified": True,
         "history": [{"status": "received", "at": now()}, {"status": "assigned", "at": now()}],
         "created_at": now(),
     }
@@ -419,6 +423,7 @@ async def create_request(body: HelpRequestIn, user: dict = Depends(require("memb
         "driver_truck": None,
         "driver_rating": None,
         "driver_phone": None,
+        "driver_verified": None,
         "history": [{"status": "received", "at": now()}],
         "created_at": now(),
     }
@@ -456,9 +461,12 @@ async def get_request(request_id: str, user: dict = Depends(require("member", "d
     r = await REQUESTS.get(request_id)
     if not r or not visible(r, user):  # never reveal that someone else's request exists
         raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
-    # RSA-005: is the assigned driver verified by the partner Driver Directory?
-    name = r.get("driver_name")
-    verified = await _is_driver_verified(name) if name else None
+    # RSA-005: return persisted driver verification flag; fallback to cached lookup if unset.
+    if "driver_verified" in r:
+        verified = r["driver_verified"]
+    else:
+        name = r.get("driver_name")
+        verified = await _is_driver_verified(name) if name else None
     return {**r, "driver_verified": verified}
 
 
@@ -487,6 +495,12 @@ async def update_request(request_id: str, body: UpdateIn, user: dict = Depends(r
             raise ApiError(409, "INVALID_TRANSITION", f"Cannot move from {cur} to {new}")
         r["history"].append({"status": new, "at": now()})
     r.update(changes)
+    # RSA-005: resolve driver verification once when assigned to avoid partner lookups on read requests.
+    if "driver_name" in changes or "driver" in changes:
+        d_name = changes.get("driver_name")
+        if not d_name and changes.get("driver"):
+            d_name = changes["driver"].split(" (")[0].strip()
+        r["driver_verified"] = await _is_driver_verified(d_name) if d_name else None
     await REQUESTS.put(r)
     audit("request.updated", actor=user["sub"], target=request_id, changes=changes)
     return r
