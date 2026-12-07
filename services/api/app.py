@@ -404,6 +404,13 @@ def healthz():
     return {"ok": True}
 
 
+@app.get("/healthz/schema", include_in_schema=False)
+async def healthz_schema():
+    """Which migrations this environment's database has, and a fingerprint of its tables and
+    columns. Structure only, never data. Used to show UAT and production stay in step."""
+    return {"version": APP_VERSION, **(await storage.schema_state())}
+
+
 @app.post("/v1/requests", status_code=201)
 async def create_request(body: HelpRequestIn, user: dict = Depends(require("member"))):
     r = {

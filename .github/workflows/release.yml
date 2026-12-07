@@ -43,6 +43,7 @@ env:
   CI_SA: ${{ vars.CI_SERVICE_ACCOUNT }}
   SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
   DURATION: ${{ inputs.duration || '180' }}
+  PROD_CLOUDSQL_INSTANCE: ${{ vars.PROD_CLOUDSQL_INSTANCE }}   # empty = in-memory data (docs/cloud-sql.md)
   GH_TOKEN: ${{ github.token }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 

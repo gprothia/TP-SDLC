@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 from datetime import datetime
@@ -43,12 +44,43 @@ async def migrate() -> list[str]:
         # One instance migrates at a time, even when several copies start together.
         await conn.execute("SELECT pg_advisory_lock(424242)")
         try:
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                " name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())"
+            )
             for f in sorted(MIGRATIONS.glob("*.sql")):
-                await conn.execute(f.read_text(encoding="utf-8"))
+                text = f.read_text(encoding="utf-8")
+                await conn.execute(text)
+                await conn.execute(
+                    "INSERT INTO schema_migrations (name, sha256) VALUES (%s, %s) "
+                    "ON CONFLICT (name) DO UPDATE SET sha256 = EXCLUDED.sha256",
+                    (f.name, hashlib.sha256(text.encode()).hexdigest()),
+                )
                 applied.append(f.name)
         finally:
             await conn.execute("SELECT pg_advisory_unlock(424242)")
     return applied
+
+
+async def schema_state() -> dict:
+    """What this database looks like, so two environments can be compared (db-sync workflow).
+
+    migrations: every migration file applied, with the checksum of its text.
+    schema_hash: a fingerprint of every table and column (name, type, nullability). Two
+    databases with the same schema_hash have the same structure; their data is never compared.
+    """
+    if not DATABASE_URL:
+        return {"storage": "memory", "migrations": [], "schema_hash": None}
+    async with await connect() as conn:
+        cur = await conn.execute("SELECT name, sha256 FROM schema_migrations ORDER BY name")
+        migrations = [{"name": n, "sha256": s} for n, s in await cur.fetchall()]
+        cur = await conn.execute(
+            "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_schema = 'public' ORDER BY table_name, column_name"
+        )
+        columns = await cur.fetchall()
+    fingerprint = hashlib.sha256(json.dumps(columns).encode()).hexdigest()
+    return {"storage": "postgres", "migrations": migrations, "schema_hash": fingerprint}
 
 
 class Requests:

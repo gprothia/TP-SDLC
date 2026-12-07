@@ -10,6 +10,7 @@
 #   scripts/prod.sh rollback          remove the canary; everyone is back on stable
 #   scripts/prod.sh logs              save the canary's logs to reports/prod/canary.log
 #   scripts/prod.sh status            what is running: copies per track and version
+#   scripts/prod.sh schema            which migrations production's database has (db-sync)
 #   scripts/prod.sh down              delete the space (do this after a demo)
 #
 # Images come from Artifact Registry, tagged with the commit (built by the UAT deploy for
@@ -42,6 +43,17 @@ credentials() {
 }
 
 exists() { kubectl get namespace "$NS" >/dev/null 2>&1; }
+
+# Cloud SQL (deploy/prod/cloudsql-patch.yaml), only when PROD_CLOUDSQL_INSTANCE is set.
+# Applied before every rollout, so both tracks always point at the same database.
+wire_db() {
+  [[ -z "${PROD_CLOUDSQL_INSTANCE:-}" ]] && return 0
+  local patch
+  patch="$(render < deploy/prod/cloudsql-patch.yaml)"
+  for d in api-stable api-canary; do
+    kubectl -n "$NS" patch deploy "$d" --type strategic -p "$patch" >/dev/null
+  done
+}
 short() { echo "${1:0:7}"; }
 current_stable() { kubectl -n "$NS" get deploy api-stable -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://'; }
 
@@ -52,6 +64,7 @@ up() {
   log "Creating production space $NS: 9 stable copies of $(short "$tag")"
   render < deploy/prod/namespace.yaml | kubectl apply -f -
   STABLE_TAG="$tag" render < deploy/prod/api.yaml | kubectl apply -f -
+  wire_db
   kubectl -n "$NS" rollout status deploy/api-stable --timeout=10m
 }
 
@@ -59,6 +72,7 @@ canary() {
   credentials
   local tag="${1:?usage: prod.sh canary <tag>}"
   exists || up "$tag"
+  wire_db
   log "Canary: 1 copy of $(short "$tag") next to 9 stable copies of $(short "$(current_stable)")"
   kubectl -n "$NS" set image deploy/api-canary api="$IMAGE:$tag"
   kubectl -n "$NS" set env deploy/api-canary APP_VERSION="$tag"
@@ -102,6 +116,7 @@ promote() {
   credentials
   local tag="${1:?usage: prod.sh promote <tag>}"
   log "Promote: all 9 stable copies to $(short "$tag"), canary removed"
+  wire_db
   kubectl -n "$NS" set image deploy/api-stable api="$IMAGE:$tag"
   kubectl -n "$NS" set env deploy/api-stable APP_VERSION="$tag"
   kubectl -n "$NS" rollout status deploy/api-stable --timeout=10m
@@ -119,6 +134,13 @@ logs() {
   mkdir -p "$REPORTS"
   kubectl -n "$NS" logs -l track=canary --tail=400 --prefix > "$REPORTS/canary.log" 2>/dev/null || true
   echo "Canary logs: $REPORTS/canary.log ($(wc -l < "$REPORTS/canary.log") lines)"
+}
+
+# Prints production's /healthz/schema JSON (asked from inside a stable copy: no public endpoint).
+schema() {
+  credentials
+  kubectl -n "$NS" exec deploy/api-stable -c api -- python3 -c \
+    "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz/schema', timeout=10).read().decode())"
 }
 
 status() {
@@ -148,6 +170,7 @@ case "${1:-}" in
   rollback) rollback ;;
   logs) logs ;;
   status) status ;;
+  schema) schema ;;
   down) down ;;
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  *) sed -n '2,18p' "$0"; exit 1 ;;
 esac

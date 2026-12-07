@@ -1,0 +1,37 @@
+# Connects a production API deployment to Cloud SQL (standards/coding.md CODE-10..12).
+# scripts/prod.sh applies it to api-stable and api-canary when PROD_CLOUDSQL_INSTANCE is set
+# (repository variable, passed in by the release workflow); without it, production keeps
+# in-memory data. Rendered with: PROD_CLOUDSQL_INSTANCE (project:region:instance).
+#
+# - The Cloud SQL Auth Proxy runs beside the API (a native sidecar) and signs in to Cloud SQL
+#   as the pod's Kubernetes service account "api" (Workload Identity), so no key is stored.
+# - The API reaches it on 127.0.0.1:5432. Its DATABASE_URL, with the password, comes from the
+#   Kubernetes secret "api-database", made from Secret Manager by scripts/cloudsql-setup.sh.
+# - Stable and canary copies share one database, so every migration must work for the old and
+#   the new code at the same time (CODE-13).
+spec:
+  template:
+    spec:
+      serviceAccountName: api
+      initContainers:
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.1
+          restartPolicy: Always            # sidecar: starts first, runs as long as the API
+          args:
+            - "--port=5432"
+            - "--structured-logs"
+            - "--health-check"
+            - "--http-address=0.0.0.0"
+            - "${PROD_CLOUDSQL_INSTANCE}"
+          startupProbe:
+            httpGet: { path: /startup, port: 9090 }
+            periodSeconds: 2
+            failureThreshold: 30
+          securityContext: { runAsNonRoot: true, allowPrivilegeEscalation: false }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+      containers:
+        - name: api
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: api-database, key: url } }

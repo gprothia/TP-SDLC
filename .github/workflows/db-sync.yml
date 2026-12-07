@@ -1,0 +1,102 @@
+name: Database in sync (UAT vs production)
+
+# Shows that UAT's and production's databases have the same structure: the same migrations,
+# applied from the same files, and the same tables and columns (standards/coding.md CODE-13).
+# Data is never compared or copied: each environment keeps its own.
+#
+# Runs after every release, every morning, and on demand (Actions -> this workflow -> Run).
+# Fails, and says what differs, when the two have drifted.
+on:
+  workflow_run:
+    workflows: ["Release (canary)"]
+    types: [completed]
+  schedule:
+    - cron: "17 14 * * *"   # 06:17 Pacific
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  CLUSTER: ${{ vars.GKE_CLUSTER }}
+  AR_REPO: ${{ vars.AR_REPO }}
+  WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+  CI_SA: ${{ vars.CI_SERVICE_ACCOUNT }}
+  API_SERVICE: tp-sdlc-uat-api
+
+jobs:
+  compare:
+    if: vars.GCP_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - uses: google-github-actions/get-gke-credentials@v3
+        with: { cluster_name: "${{ env.CLUSTER }}", location: "${{ env.REGION }}" }
+
+      - name: Ask UAT (Cloud Run, private)
+        id: uat-url
+        run: |
+          url=$(gcloud run services describe "$API_SERVICE" --region "$REGION" --format='value(status.url)')
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - uses: google-github-actions/auth@v3
+        id: token
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.CI_SA }}
+          token_format: id_token
+          id_token_audience: ${{ steps.uat-url.outputs.url }}
+          id_token_include_email: true
+      - name: Fetch both schemas
+        env:
+          UAT_URL: ${{ steps.uat-url.outputs.url }}
+          UAT_TOKEN: ${{ steps.token.outputs.id_token }}
+        run: |
+          curl -fsS -H "Authorization: Bearer $UAT_TOKEN" "$UAT_URL/healthz/schema" > uat.json
+          scripts/prod.sh schema > prod.json
+
+      - name: Compare
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          uat, prod = json.load(open("uat.json")), json.load(open("prod.json"))
+          out = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          def w(s=""): print(s); out.write(s + "\n")
+          w("### Database structure: UAT vs production\n")
+          w("| | UAT | Production |\n|---|---|---|")
+          w(f"| App version | `{uat['version'][:7]}` | `{prod['version'][:7]}` |")
+          w(f"| Storage | {uat['storage']} | {prod['storage']} |")
+          names = lambda s: [m["name"] for m in s["migrations"]]
+          w(f"| Migrations applied | {len(uat['migrations'])} | {len(prod['migrations'])} |")
+          w(f"| Schema fingerprint | `{(uat['schema_hash'] or '-')[:12]}` | `{(prod['schema_hash'] or '-')[:12]}` |")
+          w()
+          if "memory" in (uat["storage"], prod["storage"]):
+              w("Not compared: an environment still uses in-memory data (docs/cloud-sql.md).")
+              sys.exit(0)
+          problems = []
+          for m in sorted(set(names(uat)) ^ set(names(prod))):
+              where = "UAT only" if m in names(uat) else "production only"
+              problems.append(f"`{m}` is applied in {where}")
+          pu = {m["name"]: m["sha256"] for m in uat["migrations"]}
+          pp = {m["name"]: m["sha256"] for m in prod["migrations"]}
+          for m in sorted(set(pu) & set(pp)):
+              if pu[m] != pp[m]:
+                  problems.append(f"`{m}` has different contents (a migration was edited after it merged: CODE-11)")
+          if uat["schema_hash"] != prod["schema_hash"] and not problems:
+              problems.append("same migrations, but the tables or columns differ (a manual change?)")
+          if problems:
+              w("**Out of sync** ❌")
+              for p in problems:
+                  w(f"- {p}")
+              w("\nUsually production is mid-release (its canary hasn't been promoted yet): re-run after the release finishes.")
+              sys.exit(1)
+          w("**In sync** ✅ same migrations, same tables and columns. Data is separate, as it should be.")
+          PY

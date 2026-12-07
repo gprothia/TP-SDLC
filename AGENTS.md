@@ -64,8 +64,10 @@ These are facts about this repository, not rules.
   memory. Use `REQUESTS` / `DRIVERS` (`get`, `list`/`all`, `put`); they hand out copies, so
   always `put()` a changed record. Schema changes are a new file in
   `services/api/migrations/` (CODE-11), applied at start-up. Each GKE sandbox has its own
-  PostgreSQL (`deploy/app/postgres.yaml`); UAT uses Cloud SQL once `docs/cloud-sql.md` is done;
-  production still uses memory.
+  PostgreSQL (`deploy/app/postgres.yaml`); UAT and production each have their own Cloud SQL
+  instance once `docs/cloud-sql.md` is done. Stable and canary share production's database, so
+  a migration must work with the old and new code at once (CODE-13). `db-sync.yml` checks that
+  UAT's and production's structure match after every release (`scripts/prod.sh schema`).
 - **Website** (`services/web`): FastAPI-rendered pages. The browser only talks to the website,
   which calls the API server-side with the signed-in user's token (cookie `session`).
 - **API test fixtures** (`tests/api/conftest.py`): `api` (signed out), `as_user("alice")`,
