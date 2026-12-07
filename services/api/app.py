@@ -443,12 +443,25 @@ _VERIFICATION_TTL_S = 300.0
 async def _is_driver_verified(driver_name: str) -> bool:
     now_mono = time.monotonic()
     cached = _VERIFICATION_CACHE.get(driver_name)
-    if cached is not None and now_mono < cached[1]:
-        return cached[0]
-    profile = await asyncio.to_thread(driver_directory.lookup, driver_name)
-    verified = profile["verified"] if profile else False
-    _VERIFICATION_CACHE[driver_name] = (verified, now_mono + _VERIFICATION_TTL_S)
-    return verified
+    if cached is not None:
+        if isinstance(cached, asyncio.Task):
+            return await cached
+        if now_mono < cached[1]:
+            return cached[0]
+
+    async def _fetch() -> bool:
+        profile = await asyncio.to_thread(driver_directory.lookup, driver_name)
+        return profile["verified"] if profile else False
+
+    task = asyncio.create_task(_fetch())
+    _VERIFICATION_CACHE[driver_name] = task
+    try:
+        verified = await task
+        _VERIFICATION_CACHE[driver_name] = (verified, time.monotonic() + _VERIFICATION_TTL_S)
+        return verified
+    except Exception:
+        _VERIFICATION_CACHE.pop(driver_name, None)
+        raise
 
 
 @app.get("/v1/requests/{request_id}")
