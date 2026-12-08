@@ -33,12 +33,13 @@ import uuid
 from collections import deque
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 
 import driver_directory
 import storage
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from storage import DRIVERS, REQUESTS
@@ -390,6 +391,7 @@ class HelpRequestIn(BaseModel):
     type: HelpType
     location: str = Field(min_length=3, max_length=200)
     phone: str
+    notes: str | None = Field(default=None, max_length=500)
 
     @field_validator("phone")
     @classmethod
@@ -419,6 +421,7 @@ async def create_request(body: HelpRequestIn, user: dict = Depends(require("memb
         "type": body.type.value,
         "location": body.location,
         "phone": body.phone,
+        "notes": body.notes,
         "status": "received",
         "eta_minutes": None,
         "driver": None,
@@ -438,8 +441,51 @@ async def create_request(body: HelpRequestIn, user: dict = Depends(require("memb
 
 
 @app.get("/v1/requests")
-async def list_requests(user: dict = Depends(require("member", "dispatcher"))):
-    return await REQUESTS.list(member=None if user["role"] == "dispatcher" else user["sub"])
+async def list_requests(
+    q: str | None = Query(default=None, max_length=100),
+    type: HelpType | None = Query(default=None),
+    sort: Literal["newest", "oldest"] = Query(default="newest"),
+    user: dict = Depends(require("member", "dispatcher")),
+):
+    terms = q.split() if q else []
+    if len(terms) > 10:
+        return error(
+            422,
+            "VALIDATION_ERROR",
+            "Request is invalid",
+            errors=[{"field": "q", "message": "At most 10 search terms allowed"}],
+        )
+    return await REQUESTS.list(
+        member=None if user["role"] == "dispatcher" else user["sub"],
+        terms=terms,
+        help_type=type.value if type else None,
+        sort=sort,
+    )
+
+
+@app.get("/v1/requests/{request_id}/receipt")
+async def get_request_receipt(request_id: str, user: dict = Depends(require("member", "dispatcher"))):
+    r = await REQUESTS.get(request_id)
+    if not r or not visible(r, user):  # never reveal that someone else's request exists (AAA-7)
+        raise ApiError(404, "REQUEST_NOT_FOUND", "Request not found")
+    lines = [
+        "Roadside Assistance — Rescue Receipt",
+        f"Request ID: {r['id']}",
+        f"Service Type: {r['type']}",
+        f"Status: {r['status']}",
+        f"Location: {r['location']}",
+        f"Created At: {r['created_at']}",
+    ]
+    if r.get("driver"):
+        lines.append(f"Driver: {r['driver']}")
+    elif r.get("driver_name"):
+        lines.append(f"Driver: {r['driver_name']}")
+    if r.get("notes"):
+        lines.append(f"Notes: {r['notes']}")
+    return PlainTextResponse(
+        content="\n".join(lines) + "\n",
+        headers={"Content-Disposition": f'attachment; filename="{r["id"]}-receipt.txt"'},
+    )
 
 
 # RSA-005: cache partner lookups (5 min TTL) so request details stays within SLO budget (≤ 300 ms).
@@ -480,6 +526,7 @@ class UpdateIn(BaseModel):
     driver_truck: str | None = Field(default=None, max_length=120)
     driver_rating: float | None = Field(default=None, ge=1.0, le=5.0)
     driver_phone: str | None = Field(default=None, max_length=30)
+    notes: str | None = Field(default=None, max_length=500)
 
 
 @app.patch("/v1/requests/{request_id}")

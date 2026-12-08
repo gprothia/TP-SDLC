@@ -16,11 +16,13 @@ from __future__ import annotations
 import asyncio
 import html
 import os
+import re
 import time
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 API_URL = os.environ.get("API_URL", "http://localhost:8080")
 API_AUDIENCE = os.environ.get("API_AUDIENCE", "")
@@ -269,30 +271,123 @@ async def submit_request(request: Request, type: str = Form(...), location: str 
 # --------------------------------------------------------------------------- RSA-002 view requests
 
 
+def _highlight(text: str, terms: list[str]) -> str:
+    """HTML-escape text first (SEC-10), then highlight case-insensitive matching terms."""
+    safe = html.escape(text)
+    escaped_terms = [re.escape(html.escape(t)) for t in terms if t]
+    if not escaped_terms:
+        return safe
+    pattern = re.compile("(" + "|".join(escaped_terms) + ")", re.IGNORECASE)
+    return pattern.sub(r'<mark data-testid="search-highlight">\1</mark>', safe)
+
+
+def _requests_url(q: str = "", help_type: str = "", sort: str = "newest") -> str:
+    params = {}
+    if q:
+        params["q"] = q
+    if help_type:
+        params["type"] = help_type
+    if sort and sort != "newest":
+        params["sort"] = sort
+    return f"/requests?{urlencode(params)}" if params else "/requests"
+
+
 @app.get("/requests")
-async def list_requests(request: Request):
+async def list_requests(request: Request, q: str = "", type: str = "", sort: str = "newest"):
     user = await signed_in(request)
     if not user:
         return to_signin()
-    rows = (await client.get("/v1/requests", headers=auth_headers(request))).json()
+    sort_val = sort if sort in ("newest", "oldest") else "newest"
+    type_val = type if type in HELP_TYPES else ""
+    api_params: dict[str, str] = {"sort": sort_val}
+    if q.strip():
+        api_params["q"] = q.strip()
+    if type_val:
+        api_params["type"] = type_val
+    resp = await client.get("/v1/requests", params=api_params, headers=auth_headers(request))
+    rows = resp.json() if resp.status_code == 200 else []
+    error_banner = ""
+    if resp.status_code == 422:
+        detail = "; ".join(e["message"] for e in resp.json().get("errors", [])) or resp.json().get("message", "")
+        error_banner = f'<p class="error" role="alert">{html.escape(detail)}</p>'
+
+    terms = q.strip().split()
     title = "My requests" if user["role"] == "member" else "All requests"
     member_col = "<th>Member</th>" if user["role"] == "dispatcher" else ""
     body = "".join(
-        f'<tr><td><a href="/requests/{r["id"]}">{r["id"]}</a></td>'
+        f'<tr><td><a href="/requests/{r["id"]}">{_highlight(r["id"], terms)}</a></td>'
         + (f"<td>{html.escape(r['member'])}</td>" if user["role"] == "dispatcher" else "")
-        + f"<td>{HELP_TYPES[r['type']]}</td><td>{html.escape(r['location'])}</td>"
+        + f"<td>{HELP_TYPES[r['type']]}</td>"
+        f"<td>{_highlight(r['location'], terms)}"
+        + (f'<div class="muted">{_highlight(r["notes"], terms)}</div>' if r.get("notes") else "")
+        + "</td>"
+        f"<td>{_highlight(r.get('driver') or r.get('driver_name') or '—', terms)}</td>"
         f"<td>{STATUS_LABEL[r['status']]}</td></tr>"
         for r in rows
     )
-    empty = '<p class="muted">No requests yet.</p>' if not rows else ""
+
+    filter_links = [
+        f'<a href="{_requests_url(q=q.strip(), help_type="", sort=sort_val)}"'
+        + (' style="font-weight:700;text-decoration:underline"' if not type_val else "")
+        + ">All</a>"
+    ]
+    for key, label in HELP_TYPES.items():
+        active_style = ' style="font-weight:700;text-decoration:underline"' if type_val == key else ""
+        filter_links.append(
+            f'<a href="{_requests_url(q=q.strip(), help_type=key, sort=sort_val)}"{active_style}>{label}</a>'
+        )
+    filters_html = f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin:10px 0">{" ".join(filter_links)}</div>'
+
+    hidden_type = f'<input type="hidden" name="type" value="{html.escape(type_val)}">' if type_val else ""
+    sel_newest = " selected" if sort_val == "newest" else ""
+    sel_oldest = " selected" if sort_val == "oldest" else ""
+    search_form = f"""<form method="get" action="/requests"
+  style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px">
+{hidden_type}
+<label style="flex:1;min-width:220px">Search rescues
+  <input name="q" type="search" value="{html.escape(q)}"
+    placeholder="Search location, notes, driver, or ID..."></label>
+<label style="min-width:150px">Sort<select name="sort">
+  <option value="newest"{sel_newest}>Newest first</option>
+  <option value="oldest"{sel_oldest}>Oldest first</option>
+</select></label>
+<button type="submit">Search</button>
+</form>"""
+
+    has_filter = bool(q.strip() or type_val)
+    if not rows and has_filter:
+        query_note = f' for "{html.escape(q.strip())}"' if q.strip() else ""
+        empty = (
+            f'<div class="muted" style="margin-top:12px">'
+            f"<p><strong>No matching rescues</strong>{query_note}.</p>"
+            f'<p><a href="/requests">Reset search &amp; filters</a></p></div>'
+        )
+    elif not rows:
+        empty = '<p class="muted">No requests yet.</p>'
+    else:
+        empty = ""
+
     return page(
         title,
         f"""<div class="card"><h1>{title}</h1>
+{search_form}{filters_html}{error_banner}
 <table aria-label="Requests"><thead><tr>
-<th>Request</th>{member_col}<th>Help</th><th>Location</th><th>Status</th></tr></thead>
+<th>Request</th>{member_col}<th>Help</th><th>Location</th><th>Driver</th><th>Status</th></tr></thead>
 <tbody>{body}</tbody></table>{empty}</div>""",
         user,
     )
+
+
+@app.get("/requests/{request_id}/receipt")
+async def download_receipt(request: Request, request_id: str):
+    user = await signed_in(request)
+    if not user:
+        return to_signin()
+    resp = await client.get(f"/v1/requests/{request_id}/receipt", headers=auth_headers(request))
+    if resp.status_code != 200:
+        return page("Not found", '<div class="card"><h1>Request not found</h1></div>', user)
+    cd = resp.headers.get("content-disposition", f'attachment; filename="{request_id}-receipt.txt"')
+    return PlainTextResponse(content=resp.text, headers={"Content-Disposition": cd})
 
 
 def _step_state(step_key: str, status: str) -> str:
@@ -451,16 +546,38 @@ async def show_request(request: Request, request_id: str, created: int = 0):
         rate_cta = (
             f'<div class="card"><a href="/requests/{r["id"]}/rate"><button type="button">Rate rescue</button></a></div>'
         )
+    notes_row = f"<tr><th>Notes</th><td>{html.escape(r['notes'])}</td></tr>" if r.get("notes") else ""
+    summary_text = f"{r['id']} ({HELP_TYPES[r['type']]}) - {r['location']} - Driver: {r.get('driver') or 'Unassigned'}"
+    receipt_actions = f"""<div class="actions" style="margin-top:12px">
+<a href="/requests/{r["id"]}/receipt">Download receipt</a>
+<button type="button" class="btn-secondary" id="copySummaryBtn"
+  data-summary="{html.escape(summary_text)}">Copy summary</button>
+<span id="copySummaryToast" class="muted" aria-live="polite"></span>
+</div>
+<script>
+(() => {{
+  const btn = document.getElementById("copySummaryBtn");
+  const toast = document.getElementById("copySummaryToast");
+  if (btn && toast) btn.addEventListener("click", () => {{
+    const text = btn.getAttribute("data-summary") || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(text).catch(() => {{}});
+    }}
+    toast.textContent = "Summary copied.";
+  }});
+}})();
+</script>"""
     return page(
         r["id"],
         f"""<div class="card">{banner}<h1>Request {r["id"]}</h1>
 <table aria-label="Request details">
 <tr><th>Help</th><td>{HELP_TYPES[r["type"]]}</td></tr>
 <tr><th>Location</th><td>{html.escape(r["location"])}</td></tr>
+{notes_row}
 <tr><th>Status</th><td data-testid="status">{STATUS_LABEL[r["status"]]}</td></tr>
 <tr><th>ETA</th><td data-testid="eta">{eta}</td></tr>
 <tr><th>Driver</th><td data-testid="driver">{driver}</td></tr>
-</table></div>{rate_cta}{_live_tracking_html(r, user)}{update}""",
+</table>{receipt_actions}</div>{rate_cta}{_live_tracking_html(r, user)}{update}""",
         user,
     )
 
