@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Find My Past Rescues — Roadside Assistance Prototype</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">AAA</span>
+        <div>
+          <div class="brand-title">Roadside Assistance</div>
+          <div class="brand-sub">Member Portal &middot; Alice (Demo Member)</div>
+        </div>
+      </div>
+      <span class="proto-pill" title="Static clickable prototype with fake data only">
+        Prototype &middot; Fake Data Only (SPEC-2)
+      </span>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Find my past rescues</h1>
+      <p class="subtitle">
+        Search across your rescue history by <strong>location</strong>, <strong>notes</strong>,
+        <strong>driver</strong>, service type, or request ID.
+      </p>
+
+      <div class="search-box">
+        <label for="search-input" class="sr-only">Search past rescues</label>
+        <span class="search-icon" aria-hidden="true">&#128269;</span>
+        <input
+          id="search-input"
+          type="search"
+          placeholder="Search location, notes, driver… (e.g. I-80, Sam, alternator, spare)"
+          autocomplete="off"
+        />
+        <button id="clear-btn" class="clear-btn" type="button" hidden>Clear</button>
+      </div>
+
+      <div class="quick-row">
+        <span class="quick-label">Try:</span>
+        <button class="chip" type="button" data-query="I-80">I-80</button>
+        <button class="chip" type="button" data-query="Sam">Sam</button>
+        <button class="chip" type="button" data-query="alternator">alternator</button>
+        <button class="chip" type="button" data-query="parking garage">parking garage</button>
+        <button class="chip" type="button" data-query="flatbed">flatbed</button>
+      </div>
+
+      <div class="filter-bar" role="group" aria-label="Filter by service type">
+        <button class="filter-pill active" type="button" data-type="all">All</button>
+        <button class="filter-pill" type="button" data-type="tow">Tow</button>
+        <button class="filter-pill" type="button" data-type="battery">Battery</button>
+        <button class="filter-pill" type="button" data-type="flat_tyre">Flat tyre</button>
+        <button class="filter-pill" type="button" data-type="lockout">Lockout</button>
+        <button class="filter-pill" type="button" data-type="fuel">Fuel</button>
+      </div>
+    </section>
+
+    <div class="results-meta">
+      <div id="results-count" class="results-count" aria-live="polite"></div>
+      <div class="sort-wrap">
+        <label for="sort-select">Sort:</label>
+        <select id="sort-select">
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="layout">
+      <section class="results-col" aria-label="Matching rescues">
+        <div id="results-list" class="results-list"></div>
+        <div id="empty-state" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">&#128663;</div>
+          <h2>No matching rescues</h2>
+          <p id="empty-message">Try a different location, note keyword, or driver name.</p>
+          <button id="reset-all-btn" class="btn-secondary" type="button">Reset search &amp; filters</button>
+        </div>
+      </section>
+
+      <aside class="detail-col" aria-label="Rescue details">
+        <div id="detail-panel" class="detail-panel"></div>
+      </aside>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
