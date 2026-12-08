@@ -1,7 +1,7 @@
 ---
 id: RSA-007
 title: Find my past rescues
-status: approved
+status: implemented
 owner: "@gprothia"
 issue: "#17"
 ---

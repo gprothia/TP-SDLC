@@ -83,6 +83,29 @@ async def schema_state() -> dict:
     return {"storage": "postgres", "migrations": migrations, "schema_hash": fingerprint}
 
 
+def _escape_like(term: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards so user input is matched literally (CODE-10, SEC-6)."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_SEARCH_SQL_BASE = (
+    "SELECT data FROM requests "
+    "WHERE (%s::text IS NULL OR member = %s) "
+    "AND (%s::text IS NULL OR data->>'type' = %s) "
+    "AND (%s::text[] IS NULL OR EXISTS ("
+    "  SELECT 1 FROM unnest(%s::text[]) AS p "
+    "  WHERE id ILIKE p ESCAPE '\\' "
+    "     OR COALESCE(data->>'type', '') ILIKE p ESCAPE '\\' "
+    "     OR COALESCE(data->>'location', '') ILIKE p ESCAPE '\\' "
+    "     OR COALESCE(data->>'notes', '') ILIKE p ESCAPE '\\' "
+    "     OR COALESCE(data->>'driver', '') ILIKE p ESCAPE '\\' "
+    "     OR COALESCE(data->>'driver_name', '') ILIKE p ESCAPE '\\'"
+    ")) "
+)
+_SEARCH_SQL_DESC = _SEARCH_SQL_BASE + "ORDER BY created_at DESC"
+_SEARCH_SQL_ASC = _SEARCH_SQL_BASE + "ORDER BY created_at ASC"
+
+
 class Requests:
     """Help requests, keyed by id."""
 
@@ -98,18 +121,42 @@ class Requests:
             row = await cur.fetchone()
         return row[0] if row else None
 
-    async def list(self, member: str | None = None) -> list[dict]:
-        """Newest first. member=None means everyone's (dispatchers)."""
+    async def list(
+        self,
+        member: str | None = None,
+        terms: list[str] | None = None,
+        help_type: str | None = None,
+        sort: str = "newest",
+    ) -> list[dict]:
+        """Filter, search (OR across terms), and sort. member=None means everyone's (dispatchers)."""
+        clean_terms = [t.lower() for t in (terms or []) if t]
         if not DATABASE_URL:
-            rows = [r for r in self._mem.values() if member is None or r["member"] == member]
-            return copy.deepcopy(sorted(rows, key=lambda r: r["created_at"], reverse=True))
+            rows = []
+            for r in self._mem.values():
+                if member is not None and r["member"] != member:
+                    continue
+                if help_type is not None and r.get("type") != help_type:
+                    continue
+                if clean_terms:
+                    fields = (
+                        r.get("id") or "",
+                        r.get("type") or "",
+                        r.get("location") or "",
+                        r.get("notes") or "",
+                        r.get("driver") or "",
+                        r.get("driver_name") or "",
+                    )
+                    haystack = " ".join(str(v) for v in fields).lower()
+                    if not any(t in haystack for t in clean_terms):
+                        continue
+                rows.append(r)
+            return copy.deepcopy(sorted(rows, key=lambda r: r["created_at"], reverse=(sort != "oldest")))
+
+        patterns = [f"%{_escape_like(t)}%" for t in clean_terms] if clean_terms else None
+        sql = _SEARCH_SQL_ASC if sort == "oldest" else _SEARCH_SQL_DESC
+        params = (member, member, help_type, help_type, patterns, patterns)
         async with await connect() as conn:
-            if member is None:
-                cur = await conn.execute("SELECT data FROM requests ORDER BY created_at DESC")
-            else:
-                cur = await conn.execute(
-                    "SELECT data FROM requests WHERE member = %s ORDER BY created_at DESC", (member,)
-                )
+            cur = await conn.execute(sql, params)
             return [row[0] for row in await cur.fetchall()]
 
     async def put(self, r: dict, only_if_new: bool = False) -> None:
